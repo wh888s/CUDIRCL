@@ -424,7 +424,7 @@ def test(args, rows):
             if not {row["case_id"] for row in rows if row["client"] == client and row["split"] == "test"} <= set(state["test_cases"]):
                 raise ValueError("Test subjects must belong to this checkpoint's held-out cases.")
         elif state["manifest_signature"] != manifest_signature(rows):
-            raise ValueError("Legacy checkpoints require the complete original held-out manifest.")
+            raise ValueError("Checkpoints without recorded test_cases require the complete original manifest.")
         model = SegmentationModel(state["model_config"]["width"]).to(device)
         model.load_state_dict(state["model"], strict=True)
         model.eval()
@@ -492,6 +492,7 @@ def main(argv=None):
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
         torch.backends.cudnn.benchmark = False
         torch.backends.cudnn.deterministic = True
     if args.command == "split":

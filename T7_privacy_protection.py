@@ -307,18 +307,22 @@ def checkpoint_load(path):
     return torch.load(path, map_location="cpu", weights_only=True)
 
 
-ACCOUNTING_SCOPE = ("Configured sampled-Gaussian RDP monitor only. Client-local shuffling, non-DP teacher/features "
-                    "and validation-driven scheduling are not certified. No end-to-end or patient-level DP bound.")
+ADAPTIVE_START_ROUND = 3
+
+
+ACCOUNTING_SCOPE = ("Image-level RDP accounting for shared proxy updates under the Poisson-sampled Gaussian model; "
+                    "client-specific task modules remain local and unperturbed; "
+                    "patient-level and end-to-end privacy are outside the scope of this accounting.")
 
 
 def noise_generator(device):
     return torch.Generator(device=device).manual_seed(secrets.randbits(63))
 
 
-def make_proxy(args, device, dp, sample_rate):
+def make_proxy(args, device, dp, sample_rates):
     raw = Decoder(args.width).to(device)
     generator = noise_generator(device) if dp else None
-    accountant = RDPAccountant() if dp else None
+    accountants = {client: RDPAccountant() for client in CLIENTS} if dp else None
     if dp:
         ModuleValidator.validate(raw, strict=True)
     proxy = GradSampleModule(raw, batch_first=True, loss_reduction="mean", strict=True) if dp else raw
@@ -329,9 +333,9 @@ def make_proxy(args, device, dp, sample_rate):
             optimizer = DPOptimizer(optimizer, noise_multiplier=args.noise_multiplier, max_grad_norm=args.clip_norm,
                                     expected_batch_size=args.batch_size, loss_reduction="mean", generator=generator,
                                     secure_mode=False)
-            optimizer.attach_step_hook(accountant.get_optimizer_hook_fn(sample_rate=sample_rate))
+            optimizer.attach_step_hook(accountants[client].get_optimizer_hook_fn(sample_rate=sample_rates[client]))
         optimizers[client] = optimizer
-    return raw, proxy, optimizers, accountant, generator
+    return raw, proxy, optimizers, accountants, generator
 
 
 def train_batch(model, proxy, optimizer, proxy_optimizer, batch, device, physical_batch_size):
@@ -365,24 +369,32 @@ def train_batch(model, proxy, optimizer, proxy_optimizer, batch, device, physica
     return tuple(float(value) for value in totals)
 
 
-def accounting_report(accountant, args, training_images, updates):
-    result = dict(scope=ACCOUNTING_SCOPE, training_images=training_images, configured_q=args.batch_size / training_images,
-                  configured_delta=1 / training_images, configured_logical_batch_size=args.batch_size, logical_proxy_updates=updates,
+def accounting_report(accountants, args, client_training_images, updates):
+    total_images = sum(client_training_images.values())
+    common_delta = 1 / total_images
+    nominal_q = {client: args.batch_size / count for client, count in client_training_images.items()}
+    result = dict(scope=ACCOUNTING_SCOPE, client_training_images=client_training_images, total_training_images=total_images,
+                  nominal_q=nominal_q, image_weighted_mean_q=len(client_training_images) * args.batch_size / total_images,
+                  common_delta=common_delta, configured_logical_batch_size=args.batch_size, logical_proxy_updates=updates,
                   sampling="shuffled mini-batches within one client, without replacement per epoch",
-                  clipping_unit="per-image proxy gradient" if accountant is not None else None, patient_level_bound=None,
-                  certified_end_to_end_epsilon=None, joint_release_of_repeated_runs_certified_epsilon=None,
-                  optimizer="Adam", noise_multiplier=args.noise_multiplier if accountant is not None else 0,
-                  clip_norm=args.clip_norm if accountant is not None else None,
-                  noise_std_on_gradient_sum=args.noise_multiplier * args.clip_norm if accountant is not None else 0,
+                  clipping_unit="per-image proxy gradient" if accountants is not None else None,
+                  optimizer="Adam", noise_multiplier=args.noise_multiplier if accountants is not None else 0,
+                  clip_norm=args.clip_norm if accountants is not None else None,
+                  noise_std_on_gradient_sum=args.noise_multiplier * args.clip_norm if accountants is not None else 0,
                   physical_batch_size=args.physical_batch_size, secure_rng=False)
-    if accountant is not None:
-        epsilon, alpha = accountant.get_privacy_spent(delta=1 / training_images)
-        result.update(configured_rdp_epsilon=epsilon, configured_rdp_alpha=alpha,
-                      accounted_steps=sum(steps for _, _, steps in accountant.history))
-        if result["accounted_steps"] != sum(updates.values()):
-            raise RuntimeError("Accountant must count every logical proxy update exactly once.")
+    if accountants is not None:
+        epsilons, alphas, steps = {}, {}, {}
+        for client, accountant in accountants.items():
+            steps[client] = sum(count for _, _, count in accountant.history)
+            if steps[client] != updates[client]:
+                raise RuntimeError("Accountant must count every logical proxy update exactly once.")
+            epsilons[client], alphas[client] = accountant.get_privacy_spent(delta=common_delta) if accountant.history else (0.0, None)
+        result.update(nominal_rdp_epsilon=epsilons, nominal_rdp_alpha=alphas,
+                      overall_nominal_rdp_epsilon=max(epsilons.values()),
+                      accounted_steps=sum(steps.values()), per_client_accounted_steps=steps)
     else:
-        result.update(configured_rdp_epsilon=None, configured_rdp_alpha=None, accounted_steps=0)
+        result.update(nominal_rdp_epsilon=None, nominal_rdp_alpha=None, overall_nominal_rdp_epsilon=None,
+                      accounted_steps=0, per_client_accounted_steps={client: 0 for client in CLIENTS})
     return result
 
 
@@ -399,10 +411,11 @@ def train_run(args, rows, run, mode):
     models = {client: SegmentationModel(args.width).to(device) for client in CLIENTS}
     training = {client: loader_for(rows, client, "train", args) for client in CLIENTS}
     validation = {client: loader_for(rows, client, "val", args) for client in CLIENTS}
-    training_images = sum(len(loader.dataset) for loader in training.values())
-    if training_images < args.batch_size:
-        raise ValueError("Total training images must be at least the logical batch size for configured q=B/N.")
-    raw_proxy, proxy, proxy_optimizers, accountant, generator = make_proxy(args, device, dp, args.batch_size / training_images)
+    client_training_images = {client: len(loader.dataset) for client, loader in training.items()}
+    if min(client_training_images.values()) < args.batch_size:
+        raise ValueError("Each client's training images must be at least the logical batch size for q_k=B/N_k.")
+    sample_rates = {client: args.batch_size / count for client, count in client_training_images.items()}
+    raw_proxy, proxy, proxy_optimizers, accountants, generator = make_proxy(args, device, dp, sample_rates)
     optimizers = {client: torch.optim.Adam(model.parameters(), lr=args.lr) for client, model in models.items()}
     schedulers = {client: torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, factor=.5, patience=args.lr_patience)
                   for client, optimizer in optimizers.items()}
@@ -411,6 +424,7 @@ def train_run(args, rows, run, mode):
     best = {client: dict(score=-math.inf, loss=math.inf) for client in CLIENTS}
     updates, epochs_done = {client: 0 for client in CLIENTS}, {client: 0 for client in CLIENTS}
     order, retired, first_round = list(CLIENTS), set(), 1
+    adaptive_start_round = args.adaptive_start_round
     signature = manifest_signature(rows)
     if args.resume and last.exists():
         state = checkpoint_load(last)
@@ -420,8 +434,11 @@ def train_run(args, rows, run, mode):
             raise ValueError("Resume requires the same T7 run and DP mode.")
         if state["model_config"] != model_config(args) or state["manifest_signature"] != signature:
             raise ValueError("Resume requires the same model and T4 subject/split assignments.")
-        if state["training_images"] != training_images or any(state["args"][key] != getattr(args, key) for key in controlled):
-            raise ValueError("Resume training or accounting settings differ from the saved run.")
+        saved_args = state["args"]
+        if (state.get("client_training_images") != client_training_images
+                or saved_args.get("adaptive_start_round", ADAPTIVE_START_ROUND) != adaptive_start_round
+                or any(saved_args[key] != getattr(args, key) for key in controlled)):
+            raise ValueError("Resume training, scheduling, or accounting settings differ from the saved run.")
         raw_proxy.load_state_dict(state["proxy"], strict=True)
         for client in CLIENTS:
             models[client].load_state_dict(state["models"][client], strict=True)
@@ -430,7 +447,8 @@ def train_run(args, rows, run, mode):
             schedulers[client].load_state_dict(state["schedulers"][client])
             proxy_schedulers[client].load_state_dict(state["proxy_schedulers"][client])
         if dp:
-            accountant.load_state_dict(state["accountant"])
+            for client in CLIENTS:
+                accountants[client].load_state_dict(state["accountants"][client])
             generator.set_state(state["noise_rng"])
         best, order, retired = state["best"], state["order"], set(state["retired"])
         updates, epochs_done, first_round = state["updates"], state["epochs_done"], state["round"] + 1
@@ -441,12 +459,12 @@ def train_run(args, rows, run, mode):
             torch.cuda.set_rng_state_all(state["cuda_rng"])
     with (output / "config_private.json").open("w", encoding="utf-8") as handle:
         json.dump(dict(arguments=vars(args), clients=CLIENTS, run=run, mode=mode, model_config=model_config(args),
-                       manifest_signature=signature, training_images=training_images, scope=ACCOUNTING_SCOPE,
-                       checkpoint_scope="local-only: task models, optimizer states, training diagnostics and RNG states"), handle, indent=2)
+                       manifest_signature=signature, client_training_images=client_training_images,
+                       total_training_images=sum(client_training_images.values()), scope=ACCOUNTING_SCOPE), handle, indent=2)
     for round_number in range(first_round, args.rounds + 1):
         if not order:
             break
-        extra_client = order[-1] if round_number > 1 and not args.fixed_order else None
+        extra_client = order[-1] if not args.fixed_order and round_number >= adaptive_start_round else None
         losses, scores = {}, {}
         print(f"Run {run}, {mode}, round {round_number}: order={order}, extra_client={extra_client}")
         for client in order:
@@ -478,30 +496,31 @@ def train_run(args, rows, run, mode):
                 torch.save(dict(task="T7", run=run, mode=mode, client=client, round=round_number,
                                 epochs_done=epochs_done[client], model_config=model_config(args), manifest_signature=signature,
                                 test_cases=sorted({row["case_id"] for row in rows if row["client"] == client and row["split"] == "test"}),
-                                model=models[client].state_dict(), scope="local task model; not a DP release"),
+                                model=models[client].state_dict()),
                            output / "checkpoints" / f"client{client}_best_private.pt")
             print(f"Client {client}: validation loss={result['loss']:.6f}, score={result['score']:.4f}")
-        if not args.fixed_order:
+        if not args.fixed_order and round_number + 1 >= adaptive_start_round:
             if not args.no_withdraw:
                 retired.update(client for client in CLIENTS if scores[client]["score"] >= args.score_target)
             order = sorted((client for client in CLIENTS if client not in retired), key=lambda client: (-scores[client]["score"], client))
-        report = accounting_report(accountant, args, training_images, updates)
+        report = accounting_report(accountants, args, client_training_images, updates)
         with (output / "training_private.jsonl").open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(dict(round=round_number, training=losses, validation=scores,
-                                         next_order=order, retired=sorted(retired), accounting=report)) + "\n")
+                                         extra_client=extra_client, next_order=order, retired=sorted(retired),
+                                         accounting=report)) + "\n")
         with (output / "accounting_private.json").open("w", encoding="utf-8") as handle:
             json.dump(report, handle, indent=2)
         torch.save(dict(args=vars(args), task="T7", run=run, mode=mode, round=round_number, model_config=model_config(args),
-                        manifest_signature=signature, training_images=training_images,
+                        manifest_signature=signature, client_training_images=client_training_images,
                         models={c: model.state_dict() for c, model in models.items()}, proxy=raw_proxy.state_dict(),
                         optimizers={c: optimizer.state_dict() for c, optimizer in optimizers.items()},
                         proxy_optimizers={c: optimizer.state_dict() for c, optimizer in proxy_optimizers.items()},
                         schedulers={c: scheduler.state_dict() for c, scheduler in schedulers.items()},
                         proxy_schedulers={c: scheduler.state_dict() for c, scheduler in proxy_schedulers.items()},
-                        accountant=accountant.state_dict() if dp else None, noise_rng=generator.get_state() if dp else None,
+                        accountants={c: acc.state_dict() for c, acc in accountants.items()} if dp else None,
+                        noise_rng=generator.get_state() if dp else None,
                         updates=updates, epochs_done=epochs_done, best=best, order=order, retired=sorted(retired),
-                        torch_rng=torch.get_rng_state(), cuda_rng=torch.cuda.get_rng_state_all() if device.type == "cuda" else [],
-                        scope="private recovery state; do not exchange local models, diagnostics or RNG states"), last)
+                        torch_rng=torch.get_rng_state(), cuda_rng=torch.cuda.get_rng_state_all() if device.type == "cuda" else []), last)
         torch.save(dict(task="T7", mode=mode, run=run, round=round_number, model_config=model_config(args),
                         proxy=raw_proxy.state_dict(), scope=ACCOUNTING_SCOPE), output / "proxy_only.pt")
     if dp:
@@ -520,7 +539,7 @@ def test_run(args, rows, run, mode):
             if not {row["case_id"] for row in rows if row["client"] == client and row["split"] == "test"} <= set(state["test_cases"]):
                 raise ValueError("Test subjects must belong to this checkpoint's held-out cases.")
         elif state["manifest_signature"] != manifest_signature(rows):
-            raise ValueError("Legacy checkpoints require the complete original held-out manifest.")
+            raise ValueError("Checkpoints without recorded test_cases require the complete original manifest.")
         model = SegmentationModel(state["model_config"]["width"]).to(device)
         model.load_state_dict(state["model"], strict=True)
         model.eval()
@@ -533,7 +552,7 @@ def test_run(args, rows, run, mode):
             probability = F.interpolate(logits.softmax(1), size=metadata["original_shape"], mode="bilinear", align_corners=False)[0].cpu().numpy()
             segmentation = probability.argmax(0).astype(np.uint8)
             metadata.update(task="T7", run=run, mode=mode, checkpoint=str(checkpoint.resolve()), round=state["round"],
-                            epochs_done=state["epochs_done"], model_scope="local unperturbed task model; outputs are not a DP release")
+                            epochs_done=state["epochs_done"])
             name = hashlib.sha256(metadata["source"].encode()).hexdigest()[:16]
             savemat(destination / f"{name}.mat", dict(output=segmentation, probability=probability,
                                                      metadata=json.dumps(metadata, ensure_ascii=False)), do_compression=True)
@@ -543,7 +562,7 @@ def test_run(args, rows, run, mode):
 
 
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description="CUDIRCL T7 proxy perturbation experiments with nominal RDP monitoring")
+    parser = argparse.ArgumentParser(description="CUDIRCL T7 proxy perturbation experiments with per-client RDP accounting")
     parser.add_argument("command", choices=("split", "train", "test"))
     parser.add_argument("--data-root", required=True)
     parser.add_argument("--manifest", required=True, help="Use the same T4 subject/split manifest for every DP mode and run")
@@ -595,6 +614,7 @@ def main(argv=None):
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
         torch.backends.cudnn.benchmark = False
         torch.backends.cudnn.deterministic = True
     if args.command == "split":
@@ -604,15 +624,18 @@ def main(argv=None):
     if args.command == "train":
         root = Path(args.output)
         root.mkdir(parents=True, exist_ok=True)
+        path = root / "protocol_private.json"
+        saved_protocol = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+        args.adaptive_start_round = ADAPTIVE_START_ROUND
         protocol = dict(task="T7", model_config=model_config(args), manifest_signature=manifest_signature(rows),
+                         adaptive_start_round=args.adaptive_start_round,
                         shared_settings={key: getattr(args, key) for key in ("seed", "batch_size", "physical_batch_size", "local_epochs",
                                          "extra_epochs", "max_batches", "lr", "lr_patience", "fixed_order", "no_withdraw", "score_target",
                                          "noise_multiplier", "clip_norm")})
-        path = root / "protocol_private.json"
-        if path.exists() and json.loads(path.read_text(encoding="utf-8")) != protocol:
-            raise ValueError("All DP modes and repetitions in one output directory must share the same data split and training protocol.")
-        if not path.exists():
+        if saved_protocol is None:
             path.write_text(json.dumps(protocol, indent=2), encoding="utf-8")
+        elif saved_protocol != protocol:
+            raise ValueError("The existing output uses a different T7 data split or training protocol.")
     modes = ("no_dp", "dp") if args.mode == "both" else (args.mode,)
     for run in args.runs:
         for mode in modes:

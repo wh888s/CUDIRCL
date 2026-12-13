@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import random
+import warnings
 from collections import defaultdict
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -18,7 +19,25 @@ from torch.utils.data import DataLoader, Dataset
 
 HU_MIN, HU_MAX = -1024.0, 1500.0
 SINO_MIN, SINO_MAX = -0.1, 6.9
-EVAL_HU_MIN, EVAL_HU_MAX = -1000.0, 2000.0
+ASSESSMENT_HU_MIN, ASSESSMENT_HU_MAX = -1000.0, 2000.0
+BACKPROJECTION_FILTER = "astra_ram_lak_v1"
+
+UNIFORM_BACKBONES = {
+    1: ("resnet", "resnet", "resnet"),
+    2: ("unet", "unet", "resnet"),
+    3: ("deeper-resnet", "deeper-unet", "resnet"),
+    5: ("resnet", "resnet", "unet"),
+}
+HETEROGENEOUS_BACKBONES = {
+    1: ("deeper-unet", "deeper-resnet", "resnet"),
+    2: ("deeper-resnet", "deeper-unet", "resnet"),
+    3: ("unet", "unet", "resnet"),
+    4: ("resnet", "resnet", "resnet"),
+}
+
+
+def backbone_types(setup, client):
+    return HETEROGENEOUS_BACKBONES[client] if setup == 4 else UNIFORM_BACKBONES[setup]
 
 
 @dataclass(frozen=True)
@@ -32,7 +51,7 @@ class Geometry:
     dso: float
     kvp: int
     dose: float
-    mode: str = "parallel"
+    mode: str = "fanflat"
     size: int = 512
 
     def conditioning(self):
@@ -53,7 +72,7 @@ CLIENT_GEOMETRY = {
 }
 
 
-def geometry(client, mode="parallel"):
+def geometry(client, mode="fanflat"):
     return Geometry(client, *CLIENT_GEOMETRY[client], mode=mode)
 
 
@@ -124,7 +143,7 @@ def partition_cases(groups, ratios, rng):
     return allocation
 
 
-def legacy_partition(groups, preset, rng):
+def split_train_test_cases(groups, preset, rng):
     training = {case: items for case, items in groups.items() if preset[case] == "train"}
     held_out = {case: items for case, items in groups.items() if preset[case] == "test"}
     train = [item for items in training.values() for item in items]
@@ -136,7 +155,7 @@ def legacy_partition(groups, preset, rng):
         candidates.append([train, *partition_cases(held_out, (.25, .75), rng)])
     candidates = [parts for parts in candidates if all(parts)]
     if not candidates:
-        raise ValueError("Legacy train/test data need at least three independent cases; supply a final three-way manifest.")
+        raise ValueError("Train/test data need at least three independent cases; supply a three-way manifest.")
     total = len(train) + len(test)
     return min(candidates, key=lambda parts: np.abs(np.asarray(list(map(len, parts))) / total - [.8, .05, .15]).sum())
 
@@ -165,7 +184,7 @@ def make_manifest(args):
         if splits == {"unsplit"}:
             allocation = partition_cases(grouped, (.80, .05, .15), rng)
         elif splits == {"train", "test"}:
-            allocation = legacy_partition(grouped, preset, rng)
+            allocation = split_train_test_cases(grouped, preset, rng)
         elif splits == {"train", "val", "test"}:
             allocation = [[item for case, items in grouped.items() if preset[case] == split for item in items]
                           for split in ("train", "val", "test")]
@@ -251,7 +270,7 @@ class ResidualBlock(nn.Module):
 
 
 class SinoNet(nn.Module):
-    def __init__(self, width=16):
+    def __init__(self, width=16, blocks=9):
         super().__init__()
         channels = 4 * width
         self.network = nn.Sequential(
@@ -259,7 +278,7 @@ class SinoNet(nn.Module):
             nn.GroupNorm(1, width, affine=False), nn.LeakyReLU(.2, inplace=True),
             nn.Conv2d(width, channels, (1, 3), padding=(0, 1)),
             nn.GroupNorm(1, channels, affine=False), nn.LeakyReLU(.2, inplace=True),
-            *[ResidualBlock(channels, True) for _ in range(9)],
+            *[ResidualBlock(channels, True) for _ in range(blocks)],
             nn.Conv2d(channels, width, (1, 3), padding=(0, 1)),
             nn.Conv2d(width, 1, (1, 3), padding=(0, 1)))
 
@@ -321,13 +340,13 @@ class BackProjection(nn.Module):
 
 
 class ImageNet(nn.Module):
-    def __init__(self, width=16, proxy=False):
+    def __init__(self, width=16, proxy=False, deeper=False):
         super().__init__()
         channels = 4 * width
         self.start = nn.Sequential(nn.Conv2d(1, channels, 3, padding=1),
                                    nn.GroupNorm(1, channels, affine=False), nn.LeakyReLU(.2, inplace=True))
         self.blocks = nn.ModuleList([nn.Sequential(*[ResidualBlock(channels)
-                                   for _ in range(3 if proxy else 2)]) for _ in range(4)])
+                                   for _ in range(3 if proxy or deeper else 2)]) for _ in range(4)])
         self.end = nn.Sequential(nn.Conv2d(channels, width, 1), nn.Conv2d(width, 1, 1))
         self.film = (nn.Sequential(nn.Linear(8, 2 * channels), nn.ReLU(), nn.Dropout(.5),
                                   nn.Linear(2 * channels, 4 * channels), nn.ReLU(), nn.Dropout(.5),
@@ -346,13 +365,114 @@ class ImageNet(nn.Module):
         return self.end(features)
 
 
-class CTModel(nn.Module):
-
-    def __init__(self, geo, width=16, chunk_views=16):
+class SinogramUNet(nn.Module):
+    def __init__(self, width, depth=3):
         super().__init__()
-        self.sinogram = SinoNet(width)
+        channels = 4 * width
+        self.start = nn.Sequential(nn.Conv2d(1, width, (1, 3), padding=(0, 1)),
+                                   nn.GroupNorm(1, width, affine=False), nn.LeakyReLU(.2, inplace=True),
+                                   nn.Conv2d(width, channels, (1, 3), padding=(0, 1)),
+                                   nn.GroupNorm(1, channels, affine=False), nn.LeakyReLU(.2, inplace=True))
+        self.end = nn.Sequential(nn.Conv2d(channels, width, (1, 3), padding=(0, 1)),
+                                 nn.Conv2d(width, 1, (1, 3), padding=(0, 1)))
+        reduction = max(1, channels // 16)
+
+        def stage(conv):
+            return nn.Sequential(conv(channels, channels, (1, 3), padding=(0, 1)),
+                                 nn.GroupNorm(1, channels, affine=False), nn.LeakyReLU(.2, inplace=True))
+
+        def attention():
+            return nn.Sequential(nn.AdaptiveAvgPool2d(1), nn.Conv2d(channels, reduction, 1), nn.ReLU(),
+                                 nn.Conv2d(reduction, channels, 1), nn.Sigmoid())
+
+        self.encoders = nn.ModuleList(stage(nn.Conv2d) for _ in range(depth))
+        self.decoders = nn.ModuleList(stage(nn.ConvTranspose2d) for _ in range(depth))
+        self.encoder_attention = nn.ModuleList(attention() for _ in range(depth))
+        self.decoder_attention = nn.ModuleList(attention() for _ in range(depth))
+
+    @staticmethod
+    def apply_stage(stage, attention, features):
+        features = stage(features)
+        return features * attention(features)
+
+    def forward(self, sinogram):
+        first = self.start(sinogram)
+        features = first
+        for i in range(len(self.encoders) - 1):
+            features = self.apply_stage(self.encoders[i], self.encoder_attention[i], features)
+        middle = features
+        features = self.apply_stage(self.encoders[-1], self.encoder_attention[-1], features)
+        features = self.apply_stage(self.decoders[0], self.decoder_attention[0], features) + middle
+        for i in range(1, len(self.decoders)):
+            features = self.apply_stage(self.decoders[i], self.decoder_attention[i], features)
+        return self.end(features + first) + sinogram
+
+
+class ImageUNet(nn.Module):
+    def __init__(self, width, depth=4, proxy=False):
+        super().__init__()
+        channels = [2 * width * 2 ** i for i in range(depth)]
+
+        def block(inputs, outputs):
+            return nn.Sequential(nn.Conv2d(inputs, outputs, 3, padding=1, bias=False),
+                                 nn.GroupNorm(1, outputs, affine=False), nn.LeakyReLU(.2, inplace=True),
+                                 nn.Conv2d(outputs, outputs, 3, padding=1, bias=False),
+                                 nn.GroupNorm(1, outputs, affine=False), nn.LeakyReLU(.2, inplace=True))
+
+        self.encoders = nn.ModuleList(block(a, b) for a, b in zip([1, *channels], channels))
+        self.down = nn.ModuleList(nn.Conv2d(c, c, 4, stride=2, padding=1, bias=False) for c in channels[:-1])
+        self.up = nn.ModuleList(nn.ConvTranspose2d(a, b, 2, stride=2, bias=False)
+                                for a, b in zip(channels[:0:-1], channels[-2::-1]))
+        self.decoders = nn.ModuleList(block(2 * c, c) for c in reversed(channels[:-1]))
+        self.end = nn.Conv2d(channels[0], 1, 3, padding=1, bias=False)
+        self.modulation_channels = tuple(reversed(channels))
+        self.film = (nn.Sequential(nn.Linear(8, channels[-1]), nn.ReLU(), nn.Dropout(.5),
+                                   nn.Linear(channels[-1], 2 * sum(channels))) if proxy else None)
+
+    def forward(self, image, parameters=None):
+        skips = []
+        features = image
+        for encoder, down in zip(self.encoders, self.down):
+            skip = encoder(features)
+            skips.append(skip)
+            features = down(skip)
+        features = self.encoders[-1](features)
+        if self.film is not None:
+            gamma, beta = self.film(parameters).chunk(2, dim=1)
+            gamma = gamma.split(self.modulation_channels, dim=1)
+            beta = beta.split(self.modulation_channels, dim=1)
+            features = gamma[0][..., None, None] * features + beta[0][..., None, None]
+        for i, (up, decoder, skip) in enumerate(zip(self.up, self.decoders, reversed(skips)), 1):
+            features = up(features)
+            if features.shape[-2:] != skip.shape[-2:]:
+                features = F.interpolate(features, size=skip.shape[-2:], mode="nearest")
+            features = decoder(torch.cat((features, skip), dim=1))
+            if self.film is not None:
+                features = gamma[i][..., None, None] * features + beta[i][..., None, None]
+        return self.end(features)
+
+
+def image_backbone(name, width, proxy=False):
+    if name.endswith("unet"):
+        return ImageUNet(width, depth=5 if name == "deeper-unet" else 4, proxy=proxy)
+    return ImageNet(width, proxy=proxy, deeper=name == "deeper-resnet")
+
+
+class CTModel(nn.Module):
+    def __init__(self, geo, width=16, chunk_views=16, setup=1, shared_model=None):
+        super().__init__()
         self.backprojection = BackProjection(geo, chunk_views)
-        self.image = ImageNet(width)
+        if shared_model is not None:
+            self.sinogram = shared_model.sinogram
+            self.image = shared_model.image
+            self.backprojection.gain = shared_model.backprojection.gain
+        else:
+            sino, image, _ = backbone_types(setup, geo.client)
+            if sino.endswith("unet"):
+                self.sinogram = SinogramUNet(width, depth=4 if sino == "deeper-unet" else 3)
+            else:
+                self.sinogram = SinoNet(width, blocks=12 if sino == "deeper-resnet" else 9)
+            self.image = image_backbone(image, width)
 
     def forward(self, sinogram):
         private_features = self.backprojection(self.sinogram(sinogram))
@@ -389,20 +509,25 @@ def task_loss(prediction, target, paired):
 def train_batch(model, proxy, local_optimizer, proxy_optimizer, batch, device, paired):
     sinogram = batch["sinogram"].to(device)
     target = batch["ndct" if paired else "fbp"].to(device)
-    parameters = batch["parameters"].to(device)
     local_optimizer.zero_grad(set_to_none=True)
-    proxy_optimizer.zero_grad(set_to_none=True)
     private, local = model(sinogram)
-    shared = proxy(private.detach(), parameters)
-    local_loss = task_loss(local, target, paired) + F.huber_loss(local, shared.detach(), delta=.1)
-    proxy_loss = task_loss(shared, target, paired) + F.huber_loss(shared, local.detach(), delta=.1)
-    if not torch.isfinite(local_loss + proxy_loss):
+    local_loss = task_loss(local, target, paired)
+    proxy_loss = None
+    if proxy is not None:
+        proxy_optimizer.zero_grad(set_to_none=True)
+        shared = proxy(private.detach(), batch["parameters"].to(device))
+        local_loss = local_loss + F.huber_loss(local, shared.detach(), delta=.1)
+        proxy_loss = task_loss(shared, target, paired) + F.huber_loss(shared, local.detach(), delta=.1)
+
+    if not torch.isfinite(local_loss) or (proxy_loss is not None and not torch.isfinite(proxy_loss)):
         raise FloatingPointError("Nonfinite training loss; check data units and geometry.")
     local_loss.backward()
-    proxy_loss.backward()
+    if proxy_loss is not None:
+        proxy_loss.backward()
     local_optimizer.step()
-    proxy_optimizer.step()
-    return local_loss.item(), proxy_loss.item()
+    if proxy_loss is not None:
+        proxy_optimizer.step()
+    return local_loss.item(), proxy_loss.item() if proxy_loss is not None else 0.
 
 
 @torch.no_grad()
@@ -416,9 +541,9 @@ def validate(model, loader, device, paired):
         totals["loss"] += task_loss(prediction, target, paired).item() * number
         if paired:
 
-            span = EVAL_HU_MAX - EVAL_HU_MIN
-            pred = (to_hu(prediction) - EVAL_HU_MIN) / span
-            truth = (to_hu(target) - EVAL_HU_MIN) / span
+            span = ASSESSMENT_HU_MAX - ASSESSMENT_HU_MIN
+            pred = (to_hu(prediction) - ASSESSMENT_HU_MIN) / span
+            truth = (to_hu(target) - ASSESSMENT_HU_MIN) / span
             mse = (pred - truth).square().flatten(1).mean(1)
             psnr = -10 * mse.clamp_min(1e-12).log10()
             ssim = ssim_per_image(pred, truth)
@@ -442,7 +567,8 @@ def checkpoint_load(path):
 
 def model_config(args):
     return dict(geometry=args.geometry, width=args.width, chunk_views=args.chunk_views,
-                backprojection_filter="astra_ram_lak_v1")
+                backprojection_filter=BACKPROJECTION_FILTER, training_mode=args.training_mode,
+                backbone_setup=args.backbone_setup, fixed_order=bool(args.fixed_order))
 
 
 def loader_for(rows, geo, split, args, round_number=0):
@@ -466,15 +592,28 @@ def train(args, rows):
     clients = list(range(1, 5 if args.task == "T1" else 7))
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
-    (output / "checkpoints").mkdir(exist_ok=True)
-    if (output / "last.pt").exists() and not args.resume:
-        raise FileExistsError("Output already contains a run. Use --resume or a new --output.")
-    device = torch.device(args.device)
-    models = {client: CTModel(geometry(client, args.geometry), args.width, args.chunk_views).to(device) for client in clients}
-    proxy = ImageNet(args.width, proxy=True).to(device)
-    optimizers = {client: torch.optim.Adam(model.parameters(), lr=args.lr) for client, model in models.items()}
+    checkpoints = output / "checkpoints"
+    checkpoints.mkdir(exist_ok=True)
+    shared_path = checkpoints / "shared_best.pt"
+    if not args.resume and ((output / "last.pt").exists() or any(checkpoints.glob("*_best.pt"))):
+        raise FileExistsError("Output already contains checkpoints. Use --resume or a new --output.")
 
-    proxy_optimizers = {client: torch.optim.Adam(proxy.parameters(), lr=args.lr) for client in clients}
+    device = torch.device(args.device)
+    fully_shared = args.training_mode == "fully-shared"
+    adaptive = not args.fixed_order and args.training_mode != "cl-si"
+    config = model_config(args)
+    models = {}
+    for client in clients:
+        shared_model = models.get(clients[0]) if fully_shared else None
+        models[client] = CTModel(geometry(client, args.geometry), args.width, args.chunk_views,
+                                 setup=args.backbone_setup, shared_model=shared_model).to(device)
+    proxy = None
+    if args.training_mode == "cudircl":
+        proxy = image_backbone(backbone_types(args.backbone_setup, clients[0])[2], args.width, proxy=True).to(device)
+    scheduler_clients = clients[:1] if fully_shared else clients
+    optimizers = {client: torch.optim.Adam(models[client].parameters(), lr=args.lr) for client in scheduler_clients}
+    proxy_optimizers = {client: torch.optim.Adam(proxy.parameters(), lr=args.lr)
+                        for client in clients} if proxy is not None else {}
     schedulers = {client: torch.optim.lr_scheduler.ReduceLROnPlateau(opt, factor=.5, patience=args.lr_patience)
                   for client, opt in optimizers.items()}
     proxy_schedulers = {client: torch.optim.lr_scheduler.ReduceLROnPlateau(opt, factor=.5, patience=args.lr_patience)
@@ -486,12 +625,14 @@ def train(args, rows):
     source = args.resume or args.initialize_from
     if source:
         state = checkpoint_load(source)
-        if state["model_config"] != model_config(args):
+        saved_config = {"training_mode": "cudircl", "backbone_setup": 1, "fixed_order": False, **state["model_config"]}
+        if saved_config != config:
             raise ValueError("Checkpoint model configuration differs; loading is strict.")
         for client, weights in state["models"].items():
             if client in models:
                 models[client].load_state_dict(weights, strict=True)
-        proxy.load_state_dict(state["proxy"], strict=True)
+        if proxy is not None:
+            proxy.load_state_dict(state["proxy"], strict=True)
         if args.resume:
             if state["args"]["task"] != args.task or state["manifest_signature"] != manifest_signature(rows):
                 raise ValueError("Resume requires the same task and data split.")
@@ -501,15 +642,18 @@ def train(args, rows):
                           "fixed_order", "no_withdraw", "score_target", "lr", "lr_patience", "max_batches")
             if any(state["args"][key] != getattr(args, key) for key in controlled):
                 raise ValueError("Resume training settings differ from the saved run.")
-            for client in clients:
+            for client in optimizers:
                 optimizers[client].load_state_dict(state["optimizers"][client])
                 schedulers[client].load_state_dict(state["schedulers"][client])
+            for client in proxy_optimizers:
                 proxy_optimizers[client].load_state_dict(state["proxy_optimizers"][client])
                 proxy_schedulers[client].load_state_dict(state["proxy_schedulers"][client])
             best, retired, order = state["best"], set(state["retired"]), state["order"]
-            for client in clients:
-                if math.isfinite(best[client]) and not (output / "checkpoints" / f"client{client}_best.pt").exists():
-                    raise FileNotFoundError("Resume in the run directory containing its best checkpoints.")
+            best_paths = [shared_path] if fully_shared and math.isfinite(best[clients[0]]) else []
+            if not fully_shared:
+                best_paths = [checkpoints / f"client{c}_best.pt" for c in clients if math.isfinite(best[c])]
+            if any(not path.is_file() for path in best_paths):
+                raise FileNotFoundError("Resume in the run directory containing its best checkpoints.")
             first_round = state["round"] + 1
             torch.set_rng_state(state["torch_rng"])
             if device.type == "cuda" and state["cuda_rng"]:
@@ -524,18 +668,22 @@ def train(args, rows):
                 best[client] = state["best"][client]
                 torch.save(previous, output / "checkpoints" / f"client{client}_best.pt")
     with (output / "config.json").open("w", encoding="utf-8") as handle:
-        json.dump(dict(arguments=vars(args), geometry={c: asdict(geometry(c, args.geometry)) for c in clients}), handle, indent=2)
+        json.dump(dict(arguments=vars(args), model_config=config,
+                       backbones={c: backbone_types(args.backbone_setup, c) for c in clients},
+                       geometry={c: asdict(geometry(c, args.geometry)) for c in clients}), handle, indent=2)
     for round_number in range(first_round, args.rounds + 1):
         joined = clients if args.task == "T6" and round_number >= args.join_round else [1, 2, 3, 4]
         arrivals = [client for client in joined if client not in retired and client not in order]
         order = [client for client in order if client in joined and client not in retired]
         order = arrivals + order
-        extra_client = order[-1] if order and round_number > 1 and not args.fixed_order else None
+        extra_client = order[-1] if order and round_number > 1 and adaptive else None
         losses = {}
         print(f"Round {round_number}: order={order}, extra_client={extra_client}")
         for client in order:
             models[client].train()
-            proxy.train()
+            if proxy is not None:
+                proxy.train()
+            optimizer = optimizers[clients[0] if fully_shared else client]
 
             training[client].generator.manual_seed(args.seed + 10000 * round_number + client)
             epochs = args.local_epochs + (args.extra_epochs if client == extra_client else 0)
@@ -545,26 +693,39 @@ def train(args, rows):
                 for index, batch in enumerate(training[client]):
                     if args.max_batches and index >= args.max_batches:
                         break
-                    values = train_batch(models[client], proxy, optimizers[client], proxy_optimizers[client],
+                    values = train_batch(models[client], proxy, optimizer, proxy_optimizers.get(client),
                                          batch, device, paired=client != 6)
                     number = batch["sinogram"].shape[0]
                     total += np.asarray(values) * number
                     samples += number
-            losses[client] = dict(local=float(total[0] / samples), proxy=float(total[1] / samples))
-        scores = {}
-        for client in joined:
-            result = validate(models[client], validation[client], device, paired=client != 6)
-            scores[client] = result
-            if client in order:
-                schedulers[client].step(result["loss"])
-                proxy_schedulers[client].step(result["loss"])
-            if result["score"] > best[client]:
-                best[client] = result["score"]
-                torch.save(dict(client=client, task=args.task, round=round_number,
-                                split_signature=client_signature(rows, client), model_config=model_config(args),
-                                model=models[client].state_dict()), output / "checkpoints" / f"client{client}_best.pt")
+            losses[client] = dict(local=float(total[0] / samples),
+                                  proxy=float(total[1] / samples) if proxy is not None else None)
+        scores = {c: validate(models[c], validation[c], device, paired=c != 6) for c in joined}
+        if fully_shared:
+            first = clients[0]
+            schedulers[first].step(float(np.mean([result["loss"] for result in scores.values()])))
+            score = float(np.mean([result["score"] for result in scores.values()]))
+            if score > best[first]:
+                best.update(dict.fromkeys(joined, score))
+                temp_path = shared_path.with_suffix(".tmp")
+                torch.save(dict(task=args.task, round=round_number, model_config=config,
+                                split_signatures={c: client_signature(rows, c) for c in joined},
+                                model=models[first].state_dict()), temp_path)
+                temp_path.replace(shared_path)
+        else:
+            for client, result in scores.items():
+                if client in order:
+                    schedulers[client].step(result["loss"])
+                    if proxy is not None:
+                        proxy_schedulers[client].step(result["loss"])
+                if result["score"] > best[client]:
+                    best[client] = result["score"]
+                    torch.save(dict(client=client, task=args.task, round=round_number, model_config=config,
+                                    split_signature=client_signature(rows, client), model=models[client].state_dict()),
+                               checkpoints / f"client{client}_best.pt")
+        for client, result in scores.items():
             print(f"Client {client}: validation loss={result['loss']:.6f}, score={result['score']:.4f}")
-        if not args.fixed_order:
+        if adaptive:
             if not args.no_withdraw:
                 retired.update(client for client in joined if client != 6 and scores[client]["score"] >= args.score_target)
 
@@ -573,9 +734,10 @@ def train(args, rows):
         with (output / "training.jsonl").open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(dict(round=round_number, training=losses, validation=scores,
                                          next_order=order, retired=sorted(retired))) + "\n")
-        state = dict(args=vars(args), model_config=model_config(args), round=round_number,
+        state = dict(args=vars(args), model_config=config, round=round_number,
                      manifest_signature=manifest_signature(rows), models={c: m.state_dict() for c, m in models.items()},
-                     proxy=proxy.state_dict(), optimizers={c: opt.state_dict() for c, opt in optimizers.items()},
+                     proxy=proxy.state_dict() if proxy is not None else None,
+                     optimizers={c: opt.state_dict() for c, opt in optimizers.items()},
                      schedulers={c: sch.state_dict() for c, sch in schedulers.items()},
                      proxy_optimizers={c: opt.state_dict() for c, opt in proxy_optimizers.items()},
                      proxy_schedulers={c: sch.state_dict() for c, sch in proxy_schedulers.items()},
@@ -598,16 +760,24 @@ def test(args, rows):
     if args.task == "T1" and any(client > 4 for client in clients):
         raise ValueError("Clients 5/6 are external clients in T6.")
     output, device = Path(args.output), torch.device(args.device)
+    checkpoints = output / "checkpoints"
+    shared_path = checkpoints / "shared_best.pt"
+    shared = checkpoint_load(shared_path) if shared_path.is_file() else None
     for client in clients:
-        state = checkpoint_load(output / "checkpoints" / f"client{client}_best.pt")
-        config = state["model_config"]
-        if config.get("backprojection_filter") != "astra_ram_lak_v1":
-            raise ValueError("This checkpoint predates the ASTRA-aligned Ram-Lak filter; retrain with the corrected operator.")
-        geo = geometry(client, config["geometry"])
-        model = CTModel(geo, config["width"], config["chunk_views"]).to(device)
-        if state["client"] != client:
+        state = shared if shared is not None else checkpoint_load(checkpoints / f"client{client}_best.pt")
+        config = state.get("model_config") or {}
+        recorded_filter = config.get("backprojection_filter") or "unrecorded"
+        if recorded_filter != BACKPROJECTION_FILTER:
+            warnings.warn(f"Checkpoint filter: {recorded_filter}. This inference uses {BACKPROJECTION_FILTER}.",
+                          RuntimeWarning)
+        geo = geometry(client, config.get("geometry", args.geometry))
+        setup = config.get("backbone_setup", args.backbone_setup)
+        model = CTModel(geo, config.get("width", args.width), config.get("chunk_views", args.chunk_views),
+                        setup=setup).to(device)
+        if "client" in state and state["client"] != client:
             raise ValueError("Checkpoint client ID mismatch.")
-        if state["split_signature"] != client_signature(rows, client):
+        signature = state.get("split_signature") if shared is None else state["split_signatures"][client]
+        if signature is not None and signature != client_signature(rows, client):
             raise ValueError("Test manifest differs from the training run's client split.")
         model.load_state_dict(state["model"], strict=True)
         model.eval()
@@ -625,7 +795,10 @@ def test(args, rows):
                 data = dict(output=prediction[index, 0], fbp=to_hu(batch["fbp"][index, 0]).numpy(),
                             sinogram=(batch["sinogram"][index, 0] * (SINO_MAX - SINO_MIN) + SINO_MIN).numpy(),
                             case_id=case, source_name=source.name, source_path=batch["source_key"][index], client=client,
-                            checkpoint_round=state["round"], checkpoint_task=state["task"],
+                            checkpoint_round=state.get("round", -1), checkpoint_task=state.get("task", args.task),
+                            checkpoint_filter=recorded_filter, inference_filter=BACKPROJECTION_FILTER,
+                            backbone_setup=setup, training_mode=config.get("training_mode", "cudircl"),
+                            fixed_order=bool(config.get("fixed_order", False)),
                             units="HU", geometry=asdict(geo))
                 if bool(batch["has_reference"][index]):
                     data["ndct"] = to_hu(batch["ndct"][index, 0]).numpy()
@@ -644,8 +817,12 @@ def parse_args(argv=None):
     parser.add_argument("--output", default="ct_run")
     parser.add_argument("--folders", nargs=6, default=[f"client{i}" for i in range(1, 7)])
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
-    parser.add_argument("--geometry", choices=("parallel", "fanflat"), default="parallel")
+    parser.add_argument("--geometry", choices=("parallel", "fanflat"), default="fanflat")
     parser.add_argument("--width", type=int, default=16)
+    parser.add_argument("--training-mode", choices=("cudircl", "fully-shared", "cl-si"), default="cudircl",
+                        help="T1: use a proxy, pass the entire model sequentially, or train isolated local models")
+    parser.add_argument("--backbone-setup", type=int, choices=range(1, 6), default=1,
+                        help="Table 9 Setup 1-5; test recovers the setup stored in the checkpoint")
     parser.add_argument("--chunk-views", type=int, default=16)
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--workers", type=int, default=0)
@@ -674,6 +851,10 @@ def parse_args(argv=None):
         parser.error("Choose --resume or --initialize-from.")
     if args.initialize_from and (args.command != "train" or args.task != "T6"):
         parser.error("--initialize-from requires T6 training.")
+    if args.task == "T6" and (args.training_mode != "cudircl" or args.backbone_setup != 1):
+        parser.error("Figure 8 and Table 9 ablations use task T1.")
+    if args.training_mode != "cudircl" and args.backbone_setup != 1:
+        parser.error("Figure 8 fully shared and CL-SI runs use the Setup 1 backbone.")
     minimum_join = 1 if args.initialize_from or args.resume else 2
     if args.command == "train" and args.task == "T6" and args.join_round is not None and not minimum_join <= args.join_round <= args.rounds:
         parser.error(f"T6 requires {minimum_join} <= --join-round <= --rounds.")

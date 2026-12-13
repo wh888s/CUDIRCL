@@ -7,8 +7,8 @@ import sys
 EXPERIMENTS = (
     "T1_T6_ct_reconstruction",
     "T1_ct_denoising",
-    "T3_ct_segmentation",
     "T2_mri_reconstruction",
+    "T3_ct_segmentation",
     "T4_mri_segmentation",
     "T5_pathology_classification",
     "T7_privacy_protection",

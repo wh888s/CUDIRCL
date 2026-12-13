@@ -12,7 +12,7 @@ import nibabel as nib
 import numpy as np
 from PIL import Image
 from scipy.io import loadmat
-from scipy.ndimage import binary_erosion, distance_transform_edt, generate_binary_structure
+from scipy.ndimage import binary_erosion, distance_transform_edt, gaussian_filter, generate_binary_structure
 from skimage.metrics import structural_similarity
 from sklearn.metrics import auc, roc_auc_score, roc_curve
 
@@ -23,6 +23,11 @@ CLIENTS = {"T1": (1, 2, 3, 4), "T6": (5, 6), "T1_denoising": (25, 26, 27, 28),
 CELLS = ("neutrophil", "eosinophil", "basophil", "lymphocyte", "monocyte",
          "immature_granulocyte", "erythroblast", "platelet")
 ORGANS = ("kidney_left", "kidney_right", "liver", "spleen", "pancreas", "stomach")
+CT_PROTOCOLS = {
+    "normalized-255": "Centered 256x256; independent per-image min-max to 0-255; RMSE in normalized units.",
+    "fixed-hu": "Full images; shared 3000 HU range (-1000 to 2000 HU), no clipping; RMSE in HU.",
+}
+BOOTSTRAP_METRICS = {"T1": ("psnr", "ssim"), "T6": ("psnr", "ssim"), "T2": ("rmse", "ssim")}
 
 
 def read_csv(path):
@@ -128,7 +133,7 @@ def reference(row, item, prediction, args):
     value, spacing, affine = load_array(path, row.get("reference_key", "") or args.reference_key)
     if args.task == "T3" and args.space == "preprocessed" and value.ndim == 4:
         if value.shape[0] != 2:
-            raise ValueError("nnUNet reference data must contain image and label channels.")
+            raise ValueError("nnU-Net reference data must contain image and label channels.")
         value = value[1]
     if value.ndim == prediction.ndim + 1:
         index = row.get("slice", item.get("slice"))
@@ -150,24 +155,62 @@ def validate_pair(prediction, truth):
         raise ValueError("Evaluate magnitude MRI images or real CT images, not complex arrays.")
 
 
+def ct_normalized_crop(image):
+    size = 256
+    if min(image.shape) < size:
+        raise ValueError("The normalized-255 protocol needs a 256x256 center crop; use --ct-protocol fixed-hu for smaller images.")
+    y, x = ((length - size) // 2 for length in image.shape)
+    crop = image[y:y + size, x:x + size].astype(np.float32)
+    minimum = crop.min()
+    span = crop.max() - minimum
+    if span == 0:
+        raise ValueError("The normalized-255 min-max normalization is undefined for a constant crop.")
+    return 255. * (crop - minimum) / span
+
+
+def ct_ssim(left, right, scale):
+    def smooth(data):
+        return gaussian_filter(data, sigma=1.5, radius=5, mode="constant", cval=0.)
+
+    mean_x, mean_y = smooth(left), smooth(right)
+    var_x = smooth(left ** 2) - mean_x ** 2
+    var_y = smooth(right ** 2) - mean_y ** 2
+    covariance = smooth(left * right) - mean_x * mean_y
+    c1, c2 = (.01 * scale) ** 2, (.03 * scale) ** 2
+    return float(np.mean((2 * mean_x * mean_y + c1) * (2 * covariance + c2)
+                         / ((mean_x ** 2 + mean_y ** 2 + c1) * (var_x + var_y + c2))))
+
+
 def reconstruction_metrics(prediction, truth, ct, args):
     validate_pair(prediction, truth)
-    left, right = prediction.astype(np.float64), truth.astype(np.float64)
-    if left.ndim != 2 or min(left.shape) < 11:
-        raise ValueError("Reconstruction metrics require full 2D images at least 11 by 11 pixels.")
-    if ct:
-        scale, offset, units = 3000., -1000., "HU"
+    if prediction.ndim != 2 or min(prediction.shape) < 11:
+        raise ValueError("Reconstruction metrics require 2D images at least 11 by 11 pixels.")
+
+    if ct and args.ct_protocol == "normalized-255":
+        left, right = ct_normalized_crop(prediction), ct_normalized_crop(truth)
+        scale, units = 255., "per-image normalized 0-255"
+        ssim = ct_ssim(left, right, scale)
+        region = "center_256x256"
     else:
-        scale, offset = args.data_range or float(right.max()), 0.
-        units = "reference-normalized MRI" if args.mri_scale == "reference_max" else "source MRI units"
-    if not np.isfinite(scale) or scale <= 0:
-        raise ValueError("A positive reference data range is required; specify --data-range for zero-valued MRI references.")
+        left, right = prediction.astype(np.float64), truth.astype(np.float64)
+        if ct:
+            scale, offset, units = 3000., -1000., "HU"
+        else:
+            scale, offset = args.data_range or float(right.max()), 0.
+            units = "reference-normalized MRI" if args.mri_scale == "reference_max" else "source MRI units"
+        if not np.isfinite(scale) or scale <= 0:
+            raise ValueError("A positive reference data range is required; specify --data-range for zero-valued MRI references.")
+        ssim = structural_similarity((right - offset) / scale, (left - offset) / scale, data_range=1.,
+                                     gaussian_weights=True, sigma=1.5, use_sample_covariance=False, win_size=11)
+        region = "full_exported_image"
+
     mse = float(np.mean((left - right) ** 2))
-    rmse = math.sqrt(mse) / (scale if not ct and args.mri_scale == "reference_max" else 1)
-    ssim = structural_similarity((right - offset) / scale, (left - offset) / scale, data_range=1.,
-                                 gaussian_weights=True, sigma=1.5, use_sample_covariance=False, win_size=11)
-    return dict(psnr=math.inf if mse == 0 else 10 * math.log10(scale ** 2 / mse), ssim=float(ssim),
-                rmse=rmse, data_range=scale, rmse_units=units)
+    divisor = scale if not ct and args.mri_scale == "reference_max" else 1.
+    metrics = dict(psnr=math.inf if mse == 0 else 10 * math.log10(scale ** 2 / mse), ssim=float(ssim),
+                   rmse=math.sqrt(mse) / divisor, data_range=scale, rmse_units=units, evaluation_region=region)
+    if ct:
+        metrics["ct_protocol"] = args.ct_protocol
+    return metrics
 
 
 def segmentation_metrics(prediction, truth, spacing):
@@ -210,6 +253,69 @@ def summarize(rows, keys, metrics, ddof):
     return result
 
 
+def percentile_intervals(rows, keys, metrics, resamples, seed, ddof):
+    groups = defaultdict(list)
+    for row in rows:
+        groups[tuple(row.get(key, "") for key in keys)].append(row)
+
+    output = []
+    for key, samples in sorted(groups.items()):
+        subjects = [str(row.get("case_id") or "").strip() for row in samples]
+        if any(not subject for subject in subjects):
+            raise ValueError(f"Each test image needs its patient/subject case_id for bootstrap: {key}")
+        _, index = np.unique(subjects, return_inverse=True)
+        images_per_subject = np.bincount(index)
+        n_subjects = len(images_per_subject)
+        data = np.asarray([[float(row[metric]) for metric in metrics] for row in samples], dtype=float)
+        finite = np.isfinite(data).all(axis=0)
+        bounds = np.full((2, len(metrics)), np.nan)
+        if n_subjects > 1 and finite.any():
+            sums = np.zeros((n_subjects, finite.sum()))
+            np.add.at(sums, index, data[:, finite])
+            rng = np.random.default_rng(seed)
+            means = np.empty((resamples, finite.sum()))
+            chunk_size = max(1, min(512, 1_000_000 // n_subjects))
+            for start in range(0, resamples, chunk_size):
+                stop = min(start + chunk_size, resamples)
+                drawn = rng.integers(0, n_subjects, size=(stop - start, n_subjects))
+                means[start:stop] = sums[drawn].sum(axis=1) / images_per_subject[drawn].sum(axis=1)[:, None]
+            bounds[:, finite] = np.percentile(means, (2.5, 97.5), axis=0, method="linear")
+
+        for i, metric in enumerate(metrics):
+            valid = finite[i]
+            status = "ok" if valid and n_subjects > 1 else ("nonfinite_metric" if not valid else "one_subject")
+            output.append(dict(zip(keys, key), metric=metric, n_images=len(samples), n_subjects=n_subjects,
+                               mean=float(data[:, i].mean()) if valid else "",
+                               sd=float(data[:, i].std(ddof=ddof)) if valid and len(samples) > ddof else "",
+                               ci_95_low=float(bounds[0, i]) if status == "ok" else "",
+                               ci_95_high=float(bounds[1, i]) if status == "ok" else "",
+                               resamples=resamples if status == "ok" else 0, seed=seed, status=status))
+    return output
+
+
+def archived_metric_rows(paths, clients, required_metrics):
+    rows, seen = [], set()
+    for path in paths:
+        for row in read_csv(path):
+            if int(row["client"]) not in clients:
+                continue
+            for metric in required_metrics:
+                if not row.get(metric, "").strip():
+                    raise ValueError(f"Metric CSV lacks a {metric} value: {path}.")
+                row[metric] = float(row[metric])
+            method = row.get("method", "").strip()
+            source = row.get("source") or row.get("result") or row.get("image_id")
+            if source:
+                identity = (method, int(row["client"]), row.get("case_id"), source, row.get("slice"),
+                            row.get("ct_protocol"), row.get("rmse_units"))
+                if identity in seen:
+                    raise ValueError(f"Duplicate method/client/image in metric CSV: {identity}")
+                seen.add(identity)
+            row.update(method=method, client=int(row["client"]))
+            rows.append(row)
+    return rows
+
+
 def roi_mask(value, shape, args):
     if value.startswith("["):
         bounds = json.loads(value)
@@ -233,6 +339,34 @@ def cnr(image, tissue, background):
     return contrast / noise if noise else math.inf if contrast else math.nan
 
 
+@lru_cache(maxsize=32)
+def fixed_order_run(results):
+    config = results.parent / "config.json"
+    if not config.is_file():
+        return False
+    return json.loads(config.read_text(encoding="utf-8-sig")).get("arguments", {}).get("fixed_order", False)
+
+
+def ct_method(path, data, item, prediction_key):
+    if prediction_key == "fbp":
+        return "FBP"
+    mode = data.get("training_mode", item.get("training_mode", "cudircl"))
+    setup = int(data.get("backbone_setup", item.get("backbone_setup", 1)))
+    if mode == "cl-si":
+        return "CL-SI"
+    if mode not in {"cudircl", "fully-shared"}:
+        return str(mode)
+    fixed = data.get("fixed_order", item.get("fixed_order"))
+    if fixed is None:
+        results = next((parent for parent in path.parents if parent.name == "results"), None)
+        fixed = results is not None and fixed_order_run(results)
+    fixed = bool(fixed)
+    if mode == "fully-shared":
+        return "Fully Shared (Fixed Order)" if fixed else "Fully Shared"
+    name = "Fixed Order" if fixed else "CUDIRCL"
+    return name if setup == 1 else f"{name} (Setup {setup})"
+
+
 def mat_samples(args, refs):
     records, seen = [], set()
     root = Path(args.results)
@@ -250,11 +384,15 @@ def mat_samples(args, refs):
         if args.task in {"T1", "T6"} and str(data.get("units", "HU")).upper() != "HU":
             raise ValueError(f"CT reconstruction exports must use HU: {path}")
         item["client"] = client
-        identity = (client, str(item.get("case_id", "")), str(item.get("source_path", item.get("source", item.get("path", "")))), item.get("slice", ""), item.get("model_client", ""), item.get("run", ""), item.get("mode", ""))
+        method = args.method
+        if args.task in {"T1", "T6"} and not method:
+            method = ct_method(path, data, item, args.prediction_key)
+        identity = (client, str(item.get("case_id", "")), str(item.get("source_path", item.get("source", item.get("path", "")))),
+                    item.get("slice", ""), item.get("model_client", ""), item.get("run", ""), item.get("mode", ""), method)
         if identity in seen:
             raise ValueError(f"Duplicate exported sample: {path}")
         seen.add(identity)
-        row = dict(method=args.method, client=client, case_id=item.get("case_id", ""), result=str(path.resolve()),
+        row = dict(method=method, client=client, case_id=item.get("case_id", ""), result=str(path.resolve()),
                    source=identity[2], slice=item.get("slice", ""))
         prediction_key = args.prediction_key if args.task in {"T1", "T2", "T6"} else "output"
         if prediction_key not in data:
@@ -278,14 +416,12 @@ def mat_samples(args, refs):
             row.update(reference=source, **reconstruction_metrics(prediction, truth, args.task != "T2", args))
         else:
             entry = refs.find(item)
-            truth, spacing, _, source = reference(entry, item, prediction, args)
+            truth, _, _, source = reference(entry, item, prediction, args)
             validate_pair(prediction, truth)
             if not np.isin(prediction, (0, 1)).all() or not np.isin(truth, (0, 1, 2, 255)).all():
                 raise ValueError("Prostate predictions must be binary; references use 0/1, 0/255, or 0/1/2 zones.")
-            spacing = args.spacing or spacing
-            units = "mm" if spacing is not None else "pixel"
-            spacing = checked_spacing(spacing, prediction.ndim)
-            row.update(reference=source, distance_unit=units, **segmentation_metrics(prediction, truth > 0, spacing))
+            row.update(reference=source, distance_unit="pixel",
+                       **segmentation_metrics(prediction, truth > 0, spacing=None))
             if args.task == "T7":
                 row.update(run=int(item["run"]), mode=item["mode"])
         records.append(row)
@@ -335,12 +471,13 @@ def ct_segmentation(args, refs):
             raise ValueError("CT reference label IDs must identify six distinct foreground classes.")
         if not np.isin(prediction, [0, *labels]).all() or not np.equal(truth, np.rint(truth)).all() or (truth < 0).any():
             raise ValueError("Unexpected prediction labels or noninteger CT reference labels.")
-        scores = {organ: segmentation_metrics(prediction == left, truth == right, spacing) for organ, left, right in zip(ORGANS, labels, truth_labels)}
+        scores = {organ: segmentation_metrics(prediction == left, truth == right, spacing=None)
+                  for organ, left, right in zip(ORGANS, labels, truth_labels)}
         scores["kidneys"] = {metric: average([scores["kidney_left"][metric], scores["kidney_right"][metric]]) for metric in ("dsc", "assd", "jc")}
         scores["mean"] = {metric: average([scores[organ][metric] for organ in ("kidneys", *ORGANS[2:])]) for metric in ("dsc", "assd", "jc")}
         for organ, metrics in scores.items():
             rows.append(dict(method=args.method, client=client, case_id=info["case_id"], result=str(path.resolve()),
-                             reference=source, organ=organ, distance_unit="mm", **metrics))
+                             reference=source, organ=organ, distance_unit="voxel", **metrics))
     return rows
 
 
@@ -435,25 +572,41 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Evaluate exported CUDIRCL predictions independently of training/testing")
     parser.add_argument("task", choices=(*CLIENTS, "ratings"))
     parser.add_argument("--results", default="", help="Export directory or a single MAT/CSV result")
+    parser.add_argument("--metric-samples", nargs="+", help="Existing per-image metrics CSVs for CT/MRI bootstrap; require original case_id")
     parser.add_argument("--references", default="", help="CSV: client,case_id,reference; source/image identifies slices; CT references use HU; original mask manifests accepted")
     parser.add_argument("--rois", default="", help="CNR CSV: client,source_path,tissue_roi,background_roi; rectangles are JSON [y0,y1,x0,x1] or mask paths")
     parser.add_argument("--ratings", default="", help="CSV: method,reader_id,image_id,noise_reduction,structure_preservation,overall_quality; optional client")
     parser.add_argument("--data-root", default=".", help="Base directory for reference, source and ROI paths in CSV files")
     parser.add_argument("--output", required=True)
     parser.add_argument("--clients", nargs="+", type=int)
-    parser.add_argument("--method", default="CUDIRCL")
+    parser.add_argument("--method", help="Override the method label inferred from CT exports. Other tasks default to CUDIRCL.")
     parser.add_argument("--reference-key", default="", help="Optional array key for external MAT/NPZ/HDF5 references")
     parser.add_argument("--prediction-key", default="output", help="Reconstruction field to evaluate; use fbp or initial for input baselines")
     parser.add_argument("--space", choices=("native", "preprocessed"), default="native", help="T3 exported volume space")
     parser.add_argument("--label-ids", nargs=6, type=int, help="T3 reference IDs: left kidney,right kidney,liver,spleen,pancreas,stomach; default exported IDs")
-    parser.add_argument("--spacing", nargs="+", type=float, help="Physical mm spacing in array-axis order; 2D PNG masks otherwise use pixel units")
+    parser.add_argument("--spacing", nargs="+", type=float,
+                        help="Physical spacing in mm in array-axis order. T3 checks the grid but reports ASSD in voxels. "
+                             "T4/T7 ignore physical spacing and always report ASSD in pixels.")
+    parser.add_argument("--ct-protocol", choices=tuple(CT_PROTOCOLS), default="normalized-255",
+                        help="T1/T6 metrics: centered 256x256 normalized to 0-255 (default) or full-image fixed HU range")
     parser.add_argument("--mri-scale", choices=("reference_max", "source"), default="reference_max", help="T2 RMSE: shared reference-maximum normalization or exported source units")
+    parser.add_argument("--bootstrap", action="store_true", help="Subject-level percentile bootstrap confidence intervals for reconstruction metrics")
+    parser.add_argument("--bootstrap-resamples", type=int, default=5000)
+    parser.add_argument("--bootstrap-seed", type=int, default=2026)
     parser.add_argument("--data-range", type=float, help="T2 shared reference intensity range; default reference maximum")
     parser.add_argument("--ddof", type=int, choices=(0, 1), default=0)
     parser.add_argument("--allow-partial", action="store_true", help="Allow a subset of T5 folds or T7 runs/modes")
     args = parser.parse_args(argv)
-    if (args.task == "ratings" and not args.ratings) or (args.task != "ratings" and not args.results):
-        parser.error("Provide --ratings for ratings, or --results for a task.")
+    if args.method is None and args.task not in {"T1", "T6"}:
+        args.method = "CUDIRCL"
+    if args.task == "ratings" and not args.ratings:
+        parser.error("Provide --ratings for the ratings task.")
+    if args.task != "ratings" and not (args.results or args.metric_samples):
+        parser.error("Provide --results for a task or --metric-samples for a reconstruction bootstrap.")
+    if args.metric_samples and (args.results or not args.bootstrap or args.task not in BOOTSTRAP_METRICS):
+        parser.error("--metric-samples requires a reconstruction task and --bootstrap. Supply CSVs or --results.")
+    if args.bootstrap and (args.task not in BOOTSTRAP_METRICS or args.bootstrap_resamples < 1 or args.bootstrap_seed < 0):
+        parser.error("Bootstrap requires T1, T2, or T6, a positive resample count and a nonnegative seed.")
     if args.task == "T1_denoising" and not args.rois:
         parser.error("Real CT denoising needs --rois; low-dose images are not normal-dose references.")
     if args.task in {"T3", "T4", "T7"} and not args.references:
@@ -471,12 +624,19 @@ def main(argv=None):
     elif args.task == "ratings":
         rows, summary = ratings(args)
     else:
-        rows = ct_segmentation(args, refs) if args.task == "T3" else mat_samples(args, refs)
+        if args.metric_samples:
+            rows = archived_metric_rows(args.metric_samples, args.clients, BOOTSTRAP_METRICS[args.task])
+        else:
+            rows = ct_segmentation(args, refs) if args.task == "T3" else mat_samples(args, refs)
         keys = ("method", "client")
         if args.task == "T1_denoising":
             keys, metrics = ("method", "data_client", "model_client"), ("cnr", "input_cnr")
-        elif args.task in {"T1", "T2", "T6"}:
+        elif args.task in BOOTSTRAP_METRICS:
             keys, metrics = (*keys, "rmse_units"), ("psnr", "ssim", "rmse")
+            if args.task in {"T1", "T6"}:
+                keys = (*keys, "ct_protocol")
+            if args.metric_samples:
+                metrics = BOOTSTRAP_METRICS[args.task]
         else:
             keys, metrics = (*keys, "distance_unit"), ("dsc", "assd", "jc")
         if args.task == "T3":
@@ -499,9 +659,14 @@ def main(argv=None):
             summary = summarize(means, (*keys, "mode"), metrics, args.ddof)
         else:
             summary = summarize(rows, keys, metrics, args.ddof)
-        if args.task in {"T1", "T2", "T6"}:
+        if args.task in BOOTSTRAP_METRICS:
+            if args.bootstrap and rows:
+                intervals = percentile_intervals(rows, keys, BOOTSTRAP_METRICS[args.task], args.bootstrap_resamples,
+                                                 args.bootstrap_seed, args.ddof)
+                write_csv(output / "subject_bootstrap_ci.csv", intervals)
             client_means = [{**row, **{metric: row[metric + "_mean"] for metric in metrics}} for row in summary]
-            write_csv(output / "client_average.csv", summarize(client_means, ("method", "rmse_units"), metrics, args.ddof))
+            average_keys = tuple(key for key in keys if key != "client")
+            write_csv(output / "client_average.csv", summarize(client_means, average_keys, metrics, args.ddof))
         if args.task == "T1_denoising":
             matrix = [{"data_client": client, **{f"model{row['model_client']}": row["cnr_mean"] for row in summary if row["data_client"] == client}} for client in sorted({r["data_client"] for r in summary})]
             write_csv(output / "cnr_matrix.csv", matrix)
@@ -509,11 +674,23 @@ def main(argv=None):
         raise ValueError("No compatible exported test predictions or ratings found.")
     write_csv(output / "samples.csv", rows)
     write_csv(output / "summary.csv", summary)
-    protocol = dict(arguments=vars(args), ct_scale="(HU + 1000)/3000 without clipping or per-image min-max; RMSE in HU; full exported image",
-                    ssim="11x11 Gaussian, sigma=1.5, population covariance", dsc_units="percent", jc_units="fraction", assd="mean of two directed surface-distance means, connectivity=1",
+    ct_scale = (CT_PROTOCOLS[args.ct_protocol] if args.task in {"T1", "T6"} else None)
+    if args.metric_samples:
+        ct_scale = "Metric values supplied as CSV; see per-image protocol labels."
+    protocol = dict(arguments=vars(args), ct_scale=ct_scale,
+                    ssim="11x11 Gaussian, sigma=1.5, population covariance; normalized-255 uses zero-padded borders", dsc_units="percent", jc_units="fraction", assd="mean of two directed surface-distance means, connectivity=1",
                     nifti_units="meter/micron converted to mm; unspecified NIfTI units assumed mm", roc_averaging="equal fold weights; linear interpolation on 1001 FPR points",
                     empty_masks="both empty: undefined; one empty: DSC/JC=0, ASSD=infinity", mri_scaling="prediction and reference share the same reference-derived scale",
                     classification="local class 1 is positive; ACC/AUC summarized across folds", t7="summarized across independent per-run means; no privacy budget calculation")
+    if args.task == "T3":
+        protocol["assd_units"] = "voxels"
+    elif args.task in {"T4", "T7"}:
+        protocol["assd_units"] = "pixels"
+    if args.bootstrap:
+        protocol["bootstrap"] = dict(unit="case_id within method and client", estimator="mean across resampled images",
+                                     percentiles=[2.5, 97.5], percentile_method="linear",
+                                     draws=args.bootstrap_resamples, seed=args.bootstrap_seed,
+                                     one_subject="interval left empty")
     (output / "protocol.json").write_text(json.dumps(protocol, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"Evaluated {len(rows)} records; saved metrics to {output.resolve()}")
 

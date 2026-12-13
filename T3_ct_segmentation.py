@@ -690,7 +690,7 @@ def main():
     parser.add_argument("--tasks", nargs=5, default=[profile["task"] for profile in CLIENTS.values()])
     parser.add_argument("--plans-name", default="nnUNetPlansv2.1_plans_3D.pkl")
     parser.add_argument("--stage", type=int, help="Default: highest-resolution stage in each client's plans")
-    parser.add_argument("--fold", type=int, default=0, help="split only; a legacy held-out fold is separated into validation/test")
+    parser.add_argument("--fold", type=int, default=0, help="split only; a held-out fold is separated into validation/test")
     parser.add_argument("--label-ids", nargs=6, type=int, help="Source IDs: left kidney,right kidney,liver,spleen,pancreas,stomach")
     parser.add_argument("--patch-size", nargs=3, type=int, default=[48, 192, 192])
     parser.add_argument("--width", type=int, default=32)
