@@ -91,7 +91,7 @@ def partition_cases(groups, ratios, rng):
     return allocation
 
 
-def split_train_test_cases(groups, preset, rng):
+def legacy_partition(groups, preset, rng):
     training = {case: items for case, items in groups.items() if preset[case] == "train"}
     held_out = {case: items for case, items in groups.items() if preset[case] == "test"}
     train = [item for items in training.values() for item in items]
@@ -103,7 +103,7 @@ def split_train_test_cases(groups, preset, rng):
         candidates.append([train, *partition_cases(held_out, (.25, .75), rng)])
     candidates = [parts for parts in candidates if all(parts)]
     if not candidates:
-        raise ValueError("Train/test data need at least three independent cases; supply a three-way manifest.")
+        raise ValueError("Legacy train/test data need at least three independent cases; supply a final three-way manifest.")
     total = len(train) + len(test)
     return min(candidates, key=lambda parts: np.abs(np.asarray(list(map(len, parts))) / total - [.8, .05, .15]).sum())
 
@@ -136,7 +136,7 @@ def make_manifest(args):
         if source_splits == {"unsplit"}:
             allocation = partition_cases(groups, (.80, .05, .15), rng)
         elif source_splits == {"train", "test"}:
-            allocation = split_train_test_cases(groups, preset, rng)
+            allocation = legacy_partition(groups, preset, rng)
         elif source_splits == {"train", "val", "test"}:
             allocation = [[item for case, items in groups.items() if preset[case] == split for item in items]
                           for split in ("train", "val", "test")]

@@ -19,10 +19,8 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.data import DataLoader, Dataset
 
-from mri_undersampling_mask import MASK_PROTOCOL, golden_angle_mask
 
-
-CLIENTS = {7: "fastMRI", 8: "M4Raw", 9: "Calgary-Campinas-359", 10: "BraTS"}
+CLIENTS = {7: "fastMRI", 8: "M4Raw", 9: "Calgary-Campinas", 10: "BraTS"}
 KINDS = {"kspace", "calgary", "coil_images", "image", "measured"}
 
 
@@ -290,21 +288,12 @@ def infer_acs(mask):
     return acs
 
 
-@lru_cache(maxsize=16)
-def retrospective_masks(height, width, nominal, acs_width, rotation_deg):
-    mask, acs = golden_angle_mask(height, width, nominal, acs_width, rotation_deg)
-    return torch.from_numpy(mask), torch.from_numpy(acs)
-
-
-def load_masks(row, index, shape, global_path, nominal, generated=None):
+def load_masks(row, index, shape, global_path, nominal):
     height, width = shape
     inline = "mask" in array_keys(row["path"])
     source = row.get("mask_path") or global_path or (row["path"] if inline else "")
     if not source:
-        if row["kind"] != "measured" and generated:
-            mask, acs = retrospective_masks(height, width, nominal, generated["acs_width"], generated["rotation_deg"])
-            return mask, acs, MASK_PROTOCOL
-        raise ValueError("Provide the acquisition mask via mask_path or --mask-file. Retrospective data also support --generate-mask.")
+        raise ValueError("Supply the official R=10 mask in the data, mask_path column, or --mask-file.")
     keys = array_keys(source)
     key = "mask" if "mask" in keys else "image" if len(keys) == 1 and keys[0] == "image" else ""
     if not key:
@@ -324,11 +313,10 @@ def load_masks(row, index, shape, global_path, nominal, generated=None):
 
 
 class MRIDataset(Dataset):
-    def __init__(self, rows, client, split, mask_file="", acceleration=10, generated_mask=None):
+    def __init__(self, rows, client, split, mask_file="", acceleration=10):
         self.items = [(row, index) for row in rows if row["client"] == client and row["split"] == split
                       for index in range(row["start"], row["stop"])]
         self.mask_file, self.acceleration = mask_file, acceleration
-        self.generated_mask = generated_mask
         if not self.items:
             raise ValueError(f"No {split} slices for client {client}.")
 
@@ -350,15 +338,7 @@ class MRIDataset(Dataset):
             target = rss(image)
         else:
             full, target = array, None
-        mask, acs, source = load_masks(row, index, crop, self.mask_file, self.acceleration, self.generated_mask)
-        mask_details = self.generated_mask if source == MASK_PROTOCOL else {"protocol": "supplied mask"}
-        if source != MASK_PROTOCOL and str(source).lower().endswith(".npz"):
-            saved = packed_arrays(source)
-            if str(saved.get("protocol", "")) == MASK_PROTOCOL:
-                mask_details = {"protocol": MASK_PROTOCOL}
-                for key in ("acs_width", "rotation_deg"):
-                    if key in saved:
-                        mask_details[key] = np.asarray(saved[key]).item()
+        mask, acs, source = load_masks(row, index, crop, self.mask_file, self.acceleration)
         measured = torch.where(mask, full, 0)
         initial = rss(ifft2c(measured))
         maximum = initial.amax()
@@ -373,9 +353,7 @@ class MRIDataset(Dataset):
                         nominal_acceleration=self.acceleration, actual_acceleration=actual_r,
                         mask_source=source, original_shape=original, crop_shape=crop, crop_offset=offset,
                         units="source arbitrary MRI units", fft="centered orthonormal",
-                        mask_protocol=mask_details["protocol"])
-        if mask_details["protocol"] == MASK_PROTOCOL:
-            metadata["mask_parameters"] = mask_details
+                        mask_protocol="author-supplied; trajectory provenance is not inferred")
         if is_nifti(row["path"]):
             metadata["affine"] = nib.load(row["path"]).affine.tolist()
         result = dict(measured=measured / scale, mask=mask[None], acs=acs[None],
@@ -549,13 +527,12 @@ def singleton_batch(samples):
 
 def loader_for(rows, client, split, args):
     generator = torch.Generator().manual_seed(args.seed + client)
-    dataset = MRIDataset(rows, client, split, args.mask_file, args.acceleration, args.generated_mask)
-    return DataLoader(dataset, batch_size=1,
+    return DataLoader(MRIDataset(rows, client, split, args.mask_file, args.acceleration), batch_size=1,
                       shuffle=split == "train", num_workers=args.workers, collate_fn=singleton_batch,
                       pin_memory=str(args.device).startswith("cuda"), generator=generator)
 
 
-def data_signature(rows, mask_file, acceleration, generated=None):
+def data_signature(rows, mask_file, acceleration):
     records = [{key: value for key, value in row.items() if key not in {"slices"}} for row in rows]
     masks = sorted({row["mask_path"] for row in rows if row["mask_path"]} | ({mask_file} if mask_file else set()))
     inline = {}
@@ -566,8 +543,6 @@ def data_signature(rows, mask_file, acceleration, generated=None):
             inline[path] = hashlib.sha256(b"".join(values)).hexdigest()
     content = dict(rows=sorted(records, key=lambda r: (r["client"], r["case_id"], r["path"], r["start"])),
                    masks={path: file_hash(path) for path in masks}, inline_masks=inline, acceleration=acceleration)
-    if generated and not mask_file and any(not row["mask_path"] and row["path"] not in inline for row in rows):
-        content["generated_mask"] = generated
     return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
 
 
@@ -598,7 +573,7 @@ def train(args, rows):
                         for client, opt in proxy_optimizers.items()}
     training = {client: loader_for(rows, client, "train", args) for client in clients}
     validation = {client: loader_for(rows, client, "val", args) for client in clients}
-    signature = data_signature(rows, args.mask_file, args.acceleration, args.generated_mask)
+    signature = data_signature(rows, args.mask_file, args.acceleration)
     best, retired, order, first_round = {client: -math.inf for client in clients}, set(), clients.copy(), 1
     random.Random(args.seed).shuffle(order)
     if args.resume:
@@ -721,10 +696,7 @@ def parse_args(argv=None):
     parser.add_argument("--data-root", required=True)
     parser.add_argument("--manifest", required=True)
     parser.add_argument("--index", help="Subject-level source CSV without split; repeated acquisitions share case_id")
-    parser.add_argument("--mask-file", default="", help="Binary mask array or .npz with mask and optional acs_mask")
-    parser.add_argument("--generate-mask", action="store_true", help="Generate a golden-angle mask for retrospective inputs without a supplied mask")
-    parser.add_argument("--mask-acs-width", type=int, default=7, help="Centered square ACS width for --generate-mask")
-    parser.add_argument("--mask-rotation-deg", type=float, default=0., help="First spoke angle for --generate-mask")
+    parser.add_argument("--mask-file", default="", help="Official binary mask, optionally with acs_mask; no generated default")
     parser.add_argument("--output", default="mri_run")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--clients", type=int, nargs="+", choices=tuple(CLIENTS), default=list(CLIENTS), help="Clients to export in test")
@@ -762,12 +734,6 @@ def parse_args(argv=None):
     if not 0 <= args.score_target <= 100:
         parser.error("score-target must be in [0,100]")
     args.mask_file = resolve_path(args.mask_file, args.data_root)
-    args.generated_mask = None
-    if args.generate_mask:
-        if args.mask_acs_width < 1 or args.mask_acs_width % 2 != 1 or not math.isfinite(args.mask_rotation_deg):
-            parser.error("Use a positive odd --mask-acs-width and a finite --mask-rotation-deg.")
-        args.generated_mask = dict(protocol=MASK_PROTOCOL, acs_width=args.mask_acs_width,
-                                   rotation_deg=args.mask_rotation_deg)
     return args
 
 
@@ -777,7 +743,6 @@ def main(argv=None):
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(args.seed)
         torch.backends.cudnn.benchmark = False
         torch.backends.cudnn.deterministic = True
     if args.command == "split":
